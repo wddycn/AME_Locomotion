@@ -60,9 +60,8 @@ AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 if args_cli.export_only and args_cli.export is None:
     parser.error("--export-only requires --export")
-# always enable cameras to record video
-args_cli.enable_cameras = True
-if args_cli.video:
+# Export-only runs do not need a renderer unless video is requested.
+if not args_cli.export_only or args_cli.video:
     args_cli.enable_cameras = True
 
 # clear out sys.argv for Hydra

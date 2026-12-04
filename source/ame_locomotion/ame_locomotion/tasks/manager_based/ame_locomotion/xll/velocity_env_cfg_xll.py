@@ -20,7 +20,7 @@ from ame_locomotion.tasks.manager_based.ame_locomotion.terrains.stage3_terrain_c
 from ame_locomotion.tasks.manager_based.ame_locomotion.terrains.stage4_terrain_cfg import STAGE4_COURSE_TERRAINS_CFG
 
 from . import rewards as xll_rewards
-from .commands import XLLStage0VelocityCommand
+from .stage1_gait import Stage1GaitVelocityCommand, stage1_gait_curriculum
 from . import stage3 as xll_stage3
 from . import stage4 as xll_stage4
 from . import tire_task as xll_tires
@@ -64,11 +64,12 @@ class XLLAMERoughEnvCfg(G1RoughEnvCfg):
 
     actions: XLLActionsCfg = XLLActionsCfg()
 
+    enable_training_randomization: bool = True
+
     def __post_init__(self):
         super().__post_init__()
 
-        # XLL_CFG supplies the measured standing pose: root height 0.36 m and
-        # the twelve nominal leg angles used by XLL-Rough-Teleop-v0.
+        # Use the XLL asset's nominal standing pose for training resets.
         self.scene.robot = XLL_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
         # The XLL URDF calls this fixed sensor link "radar". There is no
@@ -197,7 +198,9 @@ class XLLAMERoughEnvCfg(G1RoughEnvCfg):
         self._set_training_terrains(STAGE_1_TERRAINS)
 
     def _enable_domain_randomization(self):
-        """Shared physical perturbations and policy noise for training."""
+        """Apply the shared XLL training randomization from the Stage0 baseline."""
+        if not self.enable_training_randomization:
+            return
         self.events.physics_material = EventTerm(
             func=mdp.randomize_rigid_body_material,
             mode="startup",
@@ -258,11 +261,10 @@ class XLLAMEStage0EnvCfg(XLLAMERoughEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        self.scene.num_envs = 1024
         self._set_training_terrains(STAGE_0_TERRAINS)
         self._enable_domain_randomization()
-        # Reserve 15% for pure lateral motion and 20% for low-speed in-place
-        # turning; 5% is standing and 60% remains general motion.
-        self.commands.base_velocity.class_type = XLLStage0VelocityCommand
+        self.commands.base_velocity.class_type = UniformVelocityCommand
         self.commands.base_velocity.ranges.lin_vel_x = (-1.0, 1.5)
         self.commands.base_velocity.ranges.lin_vel_y = (-0.5, 0.5)
         self.commands.base_velocity.ranges.ang_vel_z = (-1.0, 1.0)
@@ -275,19 +277,6 @@ class XLLAMEStage0EnvCfg(XLLAMERoughEnvCfg):
         # First learn to move with the compact XLL-Rough-Teleop-v0 reward set.
         self.rewards.feet_air_time.weight = 0.01
         self.rewards.feet_air_time.params["threshold"] = 0.5
-        self.rewards.lateral_turn_step_air_time = RewTerm(
-            func=xll_rewards.lateral_turn_step_air_time,
-            weight=0.2,
-            params={
-                "sensor_cfg": SceneEntityCfg(
-                    "contact_forces",
-                    body_names=["FL_foot", "FR_foot", "RL_foot", "RR_foot"],
-                    preserve_order=True,
-                ),
-                "command_name": "base_velocity",
-                "threshold": 0.15,
-            },
-        )
 
         self.rewards.termination_penalty = None
         self.rewards.flat_orientation_l2 = None
@@ -307,8 +296,14 @@ class XLLAMEStage1EnvCfg(XLLAMEStage0EnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
-        self._set_training_terrains(STAGE_1_TERRAINS)
-        self.commands.base_velocity.class_type = UniformVelocityCommand
+        self._set_training_terrains((*STAGE_1_TERRAINS, "random_rough"))
+        terrains = self.scene.terrain.terrain_generator.sub_terrains
+        terrains["hf_steppingstones"].proportion = 0.4
+        terrains["hf_gaps"].proportion = 0.4
+        terrains["random_rough"].proportion = 0.2
+        if self.curriculum.terrain_levels is not None and self.curriculum.terrain_levels.func == mdp.terrain_levels_vel:
+            self.curriculum.terrain_levels = CurrTerm(func=stage1_gait_curriculum)
+        self.commands.base_velocity.class_type = Stage1GaitVelocityCommand
         self.rewards.lateral_turn_step_air_time = None
         self.commands.base_velocity.ranges.lin_vel_x = (0.0, 1.5)
         self.commands.base_velocity.ranges.lin_vel_y = (0.0, 0.0)
@@ -325,13 +320,18 @@ class XLLAMEStage2EnvCfg(XLLAMEStage1EnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        # Stage1-only gait rehearsal must not affect later-stage tasks.
+        self.commands.base_velocity.class_type = UniformVelocityCommand
+        if self.curriculum.terrain_levels is not None and self.curriculum.terrain_levels.func == stage1_gait_curriculum:
+            self.curriculum.terrain_levels = CurrTerm(func=mdp.terrain_levels_vel)
         terrain_cfg = deepcopy(FINETUNE_ROUGH_TERRAINS_CFG)
         terrain_cfg.curriculum = self.curriculum.terrain_levels is not None
         self.scene.terrain.terrain_generator = terrain_cfg
         self.commands.base_velocity.ranges.heading = (0.0, 0.0)
-        self.events.reset_base.params["pose_range"] = {
-            "x": (-0.10, 0.10), "y": (-0.10, 0.10), "yaw": (-0.15, 0.15),
-        }
+        if not self.enable_training_randomization:
+            self.events.reset_base.params["pose_range"] = {
+                "x": (-0.10, 0.10), "y": (-0.10, 0.10), "yaw": (-0.15, 0.15),
+            }
         self.rewards.track_lin_vel_xy_exp.params["std"] = 0.4
 
         # Tighten the proven stage-0/1 objectives without re-enabling the
@@ -347,8 +347,6 @@ class XLLAMEStage2EnvCfg(XLLAMEStage1EnvCfg):
         }
         for name, weight in weights.items():
             getattr(self.rewards, name).weight = weight
-
-        self._enable_domain_randomization()
 
 
 @configclass
@@ -428,9 +426,10 @@ class XLLAMEStage4EnvCfg(XLLAMEStage3EnvCfg):
         terrain_cfg.curriculum = self.curriculum.terrain_levels is not None
         self.scene.terrain.terrain_generator = terrain_cfg
         self.scene.terrain.max_init_terrain_level = 1
-        self.events.reset_base.params["pose_range"] = {
-            "x": (-0.10, 0.10), "y": (-0.10, 0.10), "yaw": (-0.15, 0.15),
-        }
+        if not self.enable_training_randomization:
+            self.events.reset_base.params["pose_range"] = {
+                "x": (-0.10, 0.10), "y": (-0.10, 0.10), "yaw": (-0.15, 0.15),
+            }
         self.commands.base_velocity.ranges.lin_vel_x = (0.4, 1.0)
         self.commands.base_velocity.ranges.lin_vel_y = (0.0, 0.0)
         self.commands.base_velocity.ranges.heading = (0.0, 0.0)
@@ -439,6 +438,8 @@ class XLLAMEStage4EnvCfg(XLLAMEStage3EnvCfg):
 @configclass
 class XLLAMERoughPlayEnvCfg(XLLAMEStage1EnvCfg):
     """Deterministic, single-environment-friendly variant for policy playback."""
+
+    enable_training_randomization: bool = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -461,6 +462,8 @@ class XLLAMERoughPlayEnvCfg(XLLAMEStage1EnvCfg):
 class XLLAMEStage0PlayEnvCfg(XLLAMEStage0EnvCfg):
     """Stage 0 playback with the same rewards and terrains as training."""
 
+    enable_training_randomization: bool = False
+
     def __post_init__(self):
         super().__post_init__()
         self.scene.num_envs = 1
@@ -481,6 +484,8 @@ class XLLAMEStage0PlayEnvCfg(XLLAMEStage0EnvCfg):
 @configclass
 class XLLAMEStage2PlayEnvCfg(XLLAMEStage2EnvCfg):
     """Stage 2 playback without training perturbations."""
+
+    enable_training_randomization: bool = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -524,6 +529,8 @@ class XLLAMEStakes02TestEnvCfg(XLLAMEStage2PlayEnvCfg):
 @configclass
 class XLLAMEStage3PlayEnvCfg(XLLAMEStage3EnvCfg):
     """Stage 3 playback on a compact four-level stake terrain."""
+
+    enable_training_randomization: bool = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -581,9 +588,10 @@ class XLLAMETireArrayEnvCfg(XLLAMEStage2EnvCfg):
         self.commands.base_velocity.ranges.lin_vel_x = (0.4, 0.8)
         self.commands.base_velocity.ranges.lin_vel_y = (0.0, 0.0)
         self.commands.base_velocity.ranges.ang_vel_z = (0.0, 0.0)
-        self.events.reset_base.params["pose_range"] = {
-            "x": (-0.10, 0.10), "y": (-0.10, 0.10), "yaw": (-0.15, 0.15),
-        }
+        if not self.enable_training_randomization:
+            self.events.reset_base.params["pose_range"] = {
+                "x": (-0.10, 0.10), "y": (-0.10, 0.10), "yaw": (-0.15, 0.15),
+            }
         feet_names = ["FL_foot", "FR_foot", "RL_foot", "RR_foot"]
         self.rewards.safe_tire_array_foot_contacts = RewTerm(
             func=xll_tires.safe_tire_array_foot_contacts,
@@ -615,6 +623,8 @@ class XLLAMETireArrayEnvCfg(XLLAMEStage2EnvCfg):
 @configclass
 class XLLAMETireArrayPlayEnvCfg(XLLAMETireArrayEnvCfg):
     """Tire-array playback with physical perturbations and scan noise disabled."""
+
+    enable_training_randomization: bool = False
 
     def __post_init__(self):
         super().__post_init__()

@@ -175,7 +175,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # save resume path before creating a new log_dir
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
-        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+        checkpoint = Path(agent_cfg.load_checkpoint).expanduser()
+        if checkpoint.is_file():
+            resume_path = str(checkpoint.resolve())
+        elif checkpoint.is_absolute() or checkpoint.parent != Path("."):
+            raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
+        else:
+            resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
     # wrap for video recording
     if args_cli.video:

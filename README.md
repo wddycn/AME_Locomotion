@@ -131,3 +131,25 @@ Stage 4 的专用播放任务已移除。部署前仍需单独核对高程图和
 
 ---
 
+
+### XLL 梅花桩与轮胎阵联合训练
+
+新增 `AME-XLL-Stage3-v0`，回放任务为 `AME-XLL-Stage3-Play-v0`。
+从 Stage2 checkpoint 续训，默认 256 个并行环境，梅花桩与大面积随机轮胎场各占一半。
+轮胎尺寸和高度独立随机，跟踪速度时奖励地面支撑、惩罚踩轮胎表面，不使用固定通道或出口终止。
+使用 Stage3 前进速度与目标朝向控制。详细参数及播放命令见 [XLLREADME.md](XLLREADME.md)。
+
+```bash
+python scripts/rsl_rl/train.py \
+  --task AME-XLL-Stage3-v0 \
+  --resume --load_run <Stage2训练目录名> --checkpoint <模型文件名.pt> \
+  --num_envs 256 --max_iterations 3000 --headless
+```
+
+回放使用 `scripts/rsl_rl/play.py --task AME-XLL-Stage3-Play-v0 --num_envs 2 --checkpoint <联合训练模型路径>`。
+默认显示两个环境，分别分配轮胎阵和梅花桩。尚需在 Isaac Sim 中验证完整训练运行。
+
+
+联合任务训练调整（2026-11-17）：恢复 Stage3 的前进速度 0～1.5 m/s、横移为零、目标朝向为零的朝向控制，回合 20 秒，地形精度 0.05 m。初始等级保守设为 0～1，未恢复旧 Stage3 的 0～5。梅花桩沿用原 4 m 位移课程；轮胎场行进超过 2 m 且回合平均轮胎表面支撑比例低于 5% 才升级，低行进距离时降级。TensorBoard 的 `Curriculum/terrain_levels/` 下分别记录 `tires_level`、`stakes_level`、两类即时速度误差及轮胎回合表面接触比例。建议从原 Stage2 或正常行走的 Stage3 checkpoint 新开运行，不从已停滞的联合策略继续。播放固定前进 0.6 m/s、横移为零并保持目标朝向。
+
+任务名称更新：原单独梅花桩 Stage3 和 Stage4 已取消注册。现 `AME-XLL-Stage3-v0` / `AME-XLL-Stage3-Play-v0` 对应原联合任务，训练内容、奖励、列数及观测动作接口不变；旧 `AME-XLL-Stakes-Tire-*` 名称不再注册。既有 checkpoint 和日志保留，可使用新任务名加载。内部旧配置类保留用于继承和历史配置引用，不代表仍有旧任务入口。
